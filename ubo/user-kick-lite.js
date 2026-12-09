@@ -756,12 +756,26 @@
     b.appendChild(badge);
     return b;
   }
+  // Right-hand button cluster of whichever top navbar is visible (works logged in and out).
+  function navClusters() {
+    return [...document.querySelectorAll('nav')].filter((n) => {
+      const r = n.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && r.top < 8;
+    }).map((n) => n.lastElementChild).filter((c) => c && c.querySelector('button, a'));
+  }
+  const ICON_BTN_STYLE = 'display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;flex:none;border:0;border-radius:8px;background:transparent;color:inherit;cursor:pointer;';
   function ensureNavButton() {
-    const anchors = [...document.querySelectorAll('[data-testid="navbar-display-language"]')].filter((a) => a.offsetParent !== null);
-    for (const a of anchors) {
-      if (a.parentElement.querySelector(':scope > .kl-gear')) continue;
-      a.parentElement.insertBefore(historyBtn(a.className), a);
-      a.parentElement.insertBefore(makeBtn('kl-gear', GEAR, 'Kick Lite settings (Alt+K)', openPanel, a.className), a);
+    const anchors = navClusters();
+    for (const c of anchors) {
+      if (c.querySelector(':scope > .kl-gear')) continue;
+      // Borrow the look of one of Kick's own icon-only buttons when there is one.
+      const tpl = [...c.querySelectorAll(':scope > button')]
+        .find((b) => b.querySelector('svg') && !b.textContent.trim() && !/kl-/.test(b.className));
+      const h = historyBtn(tpl ? tpl.className : '');
+      const g = makeBtn('kl-gear', GEAR, 'Kick Lite settings (Alt+K)', openPanel, tpl ? tpl.className : '');
+      if (!tpl) { h.style.cssText += ICON_BTN_STYLE; g.style.cssText += ICON_BTN_STYLE; }
+      c.insertBefore(g, c.firstChild);
+      c.insertBefore(h, g);
       updateBadges();
     }
     let fab = document.getElementById('kl-fab');
