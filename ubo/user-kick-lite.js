@@ -22,6 +22,14 @@
     reduceEffects: true,    // kill animations/transitions/backdrop blur
     blockTelemetry: true,   // in-page tracker blocking (backup for uBlock Origin)
     blockStripe: true,      // block Stripe.js (breaks subs / Kicks purchases)
+    afk: false,             // AFK watch-time farming: lowest quality, muted, video hidden
+    afkHideChat: true,
+    afkSwitch: true,        // hop to the next live channel in afkList when the current one ends
+    afkList: '',
+    afkCampaign: '',        // drop campaign id to farm ('' = use afkList)
+    chatOnlyMe: false,      // hide every chatter except me and the streamer
+    myName: '',             // my Kick username (auto-detected when possible)
+    hideMoney: true,        // hide Subscribe / Gift subs / Get KICKs buttons
   };
   const S = (() => {
     try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(KEY) || '{}') }; }
@@ -92,6 +100,100 @@
     }
   }
   /* ------------------------------------------------------------------ *
+   * Chat filter: only me + the streamer
+   * Live chat arrives as JSON over Kick's realtime websocket (Centrifugo, older builds: Pusher);
+   * history comes from /api/v1/chat/{id}/history. Both are filtered before Kick renders them,
+   * so the chat list has no gaps. Installed at document-start; toggling needs a reload.
+   * ------------------------------------------------------------------ */
+  const streamerSlug = () => {
+    const s = (location.pathname.split('/')[1] || '').toLowerCase();
+    return /^[\w-]+$/.test(s) ? s : '';
+  };
+  function chatAllowed(snd) {
+    if (!snd || typeof snd !== 'object') return true;
+    const names = [snd.slug, snd.username].filter(Boolean).map((x) => String(x).toLowerCase());
+    const me = String(S.myName || '').trim().toLowerCase();
+    if (me && names.some((n) => n === me || n.replace(/_/g, '-') === me.replace(/_/g, '-'))) return true;
+    const st = streamerSlug();
+    if (st && names.some((n) => n === st || n.replace(/_/g, '-') === st)) return true;
+    const badges = [...((snd.identity && snd.identity.badges) || []), ...((snd.identity && snd.identity.badges_v2) || [])];
+    return badges.some((b) => b && /broadcaster/i.test(String(b.type || b.badge_type || b.name || '')));
+  }
+  // Returns the frame text to deliver ('' = drop the whole frame).
+  function filterChatFrame(raw) {
+    if (typeof raw !== 'string' || raw.indexOf('ChatMessageEvent') === -1) return raw;
+    const keep = raw.split('\n').filter((line) => {
+      if (line.indexOf('ChatMessageEvent') === -1) return true;
+      try {
+        const f = JSON.parse(line);
+        const ev = (f.push && f.push.pub && f.push.pub.data) || f;           // Centrifugo push or Pusher frame
+        if (!/ChatMessageEvent$/.test(String(ev.event || ''))) return true;
+        const d = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
+        return chatAllowed(d && d.sender);
+      } catch { return true; }
+    });
+    return keep.join('\n');
+  }
+  if (S.chatOnlyMe) {
+    const NativeWS = window.WebSocket;
+    const wrapped = new WeakMap();
+    const wrap = (fn) => {
+      if (typeof fn !== 'function') return fn;
+      if (!wrapped.has(fn)) {
+        wrapped.set(fn, function (e) {
+          if (!e || typeof e.data !== 'string') return fn.call(this, e);
+          const out = filterChatFrame(e.data);
+          if (out === e.data) return fn.call(this, e);
+          if (!out) return undefined;
+          return fn.call(this, new MessageEvent('message', { data: out, origin: e.origin, lastEventId: e.lastEventId }));
+        });
+      }
+      return wrapped.get(fn);
+    };
+    class KLWebSocket extends NativeWS {
+      addEventListener(type, fn, opts) { return super.addEventListener(type, type === 'message' ? wrap(fn) : fn, opts); }
+      removeEventListener(type, fn, opts) { return super.removeEventListener(type, type === 'message' && wrapped.has(fn) ? wrapped.get(fn) : fn, opts); }
+      set onmessage(fn) { super.onmessage = wrap(fn); }
+      get onmessage() { return super.onmessage; }
+    }
+    window.WebSocket = KLWebSocket;
+    const nativeFetch = window.fetch;
+    const klFetch = async function (input, init) {
+      const res = await nativeFetch.apply(this, arguments);
+      try {
+        const url = typeof input === 'string' ? input : (input && input.url) || '';
+        if (!/\/api\/v\d+\/chat\/\d+\/history/.test(url) || !res.ok) return res;
+        const j = await res.clone().json();
+        const list = j && j.data && j.data.messages;
+        if (!Array.isArray(list)) return res;
+        j.data.messages = list.filter((m) => chatAllowed(m && m.sender));
+        return new Response(JSON.stringify(j), { status: res.status, statusText: res.statusText, headers: res.headers });
+      } catch { return res; }
+    };
+    klFetch.toString = () => 'function fetch() { [native code] }';
+    window.fetch = klFetch;
+  }
+  // Fallback for anything that still reaches the DOM (hidden rows may leave a small gap).
+  function hideChatRow(row) {
+    if (!S.chatOnlyMe || !row || !row.matches || !row.matches('#channel-chatroom [data-index]')) return;
+    const u = row.querySelector('button[data-prevent-expand][title]');
+    if (!u) return;
+    const name = u.getAttribute('title');
+    if (!chatAllowed({ username: name, slug: name })) row.style.display = 'none';
+  }
+  async function detectMyName() {
+    if (S.myName || !getCookie('session_token')) return;
+    for (const url of ['/api/auth/session', '/api/v1/user']) {
+      try {
+        const r = await fetch(url, { credentials: 'include', headers: { Accept: 'application/json', Authorization: 'Bearer ' + getCookie('session_token') } });
+        if (!r.ok) continue;
+        const j = await r.json();
+        const name = (j && (j.username || (j.user && (j.user.username || j.user.slug)) || j.slug)) || '';
+        if (name) { S.myName = String(name); save(); log('detected username', S.myName); return; }
+      } catch {}
+    }
+  }
+  /* ------------------------------------------------------------------ *
    * SPA navigation events
    * ------------------------------------------------------------------ */
   for (const m of ['pushState', 'replaceState']) {
@@ -107,7 +209,13 @@
    * Auto highest quality
    * ------------------------------------------------------------------ */
   // Kick stores the per-tab choice in sessionStorage as the height ("1080", "720", ...).
-  try { if (S.autoQuality) sessionStorage.setItem('stream_quality', String(S.qualityCap || 1080)); } catch {}
+  const seedQuality = () => {
+    try {
+      if (S.afk) sessionStorage.setItem('stream_quality', '160');
+      else if (S.autoQuality) sessionStorage.setItem('stream_quality', String(S.qualityCap || 1080));
+    } catch {}
+  };
+  seedQuality();
   const parseQ = (t) => {
     const m = /(\d{3,4})p(\d{2,3})?/i.exec(t || '');
     return m ? { h: +m[1], fps: +(m[2] || 30) } : null;
@@ -125,7 +233,7 @@
     });
   }
   async function ensureQuality(force = false) {
-    if (!S.autoQuality || qBusy) return;
+    if ((!S.autoQuality && !S.afk) || qBusy) return;
     const video = document.querySelector('#video-player') || document.querySelector('#injected-channel-player video');
     if (!video || video.readyState < 2) return;
     const player = video.closest('#injected-channel-player') || video.parentElement?.parentElement?.parentElement;
@@ -179,9 +287,10 @@
           };
         }).filter((o) => o.q);
         if (!opts.length) { esc(box); await sleep(150); continue; }
-        const best = opts
-          .filter((o) => !o.locked && (!S.qualityCap || o.q.h <= S.qualityCap))
-          .sort((a, b) => b.q.h - a.q.h || b.q.fps - a.q.fps)[0];
+        const pool = opts.filter((o) => !o.locked && (S.afk || !S.qualityCap || o.q.h <= S.qualityCap));
+        const best = S.afk
+          ? pool.sort((a, b) => a.q.h - b.q.h || a.q.fps - b.q.fps)[0]   // AFK: lowest = least data
+          : pool.sort((a, b) => b.q.h - a.q.h || b.q.fps - a.q.fps)[0];
         if (best && !best.checked) {
           best.el.click();
           log('quality ->', best.label);
@@ -262,7 +371,7 @@
   }
   const unseenCount = () => {
     const seen = Number(localStorage.getItem(HSEEN) || 0);
-    return readHistory().filter((e) => e.ok && e.t > seen).length;
+    return readHistory().filter((e) => e.ok && e.type !== 'AFK' && e.t > seen).length;
   };
   function walk(o, fn, seen = new Set()) {
     if (!o || typeof o !== 'object' || seen.has(o)) return;
@@ -358,6 +467,146 @@
     claimTimer = setInterval(runClaims, Math.max(1, S.claimEveryMin) * 60000);
   }
   onReady(() => { setTimeout(runClaims, 8000); scheduleClaims(); });
+  /* ------------------------------------------------------------------ *
+   * AFK watch-time farming
+   * Kick credits watch time (and drop progress) while its player is PLAYING/BUFFERING:
+   * the page sends "tracking.user.watch.livestream" over the viewer websocket every ~2 min.
+   * Quality and visibility don't matter, so we hold 160p, muted, with the video hidden.
+   * ------------------------------------------------------------------ */
+  const RESERVED = new Set(['browse', 'categories', 'category', 'following', 'search', 'settings', 'drops',
+    'subscriptions', 'dashboard', 'videos', 'clips', 'auth', 'login', 'signup', 'messages', 'notifications',
+    'transactions', 'kicks', 'terms-of-service', 'privacy-policy', 'community-guidelines', 'dmca-policy']);
+  const currentSlug = () => {
+    const s = (location.pathname.split('/')[1] || '').toLowerCase();
+    return /^[\w-]+$/.test(s) && !RESERVED.has(s) ? s : '';
+  };
+  const afkChannels = () => String(S.afkList || '').split(/[\s,]+/)
+    .map((s) => s.trim().replace(/^https?:\/\/(www\.)?kick\.com\//i, '').replace(/[/?#].*$/, '').toLowerCase())
+    .filter((s) => /^[\w-]+$/.test(s));
+  const getJSON = async (url) => {
+    const r = await fetch(url, { headers: { Accept: 'application/json' }, credentials: 'include' });
+    if (!r.ok) throw new Error(`${url} -> ${r.status}`);
+    return r.json();
+  };
+  async function channelState(slug) {
+    const j = await getJSON(`/api/v2/channels/${encodeURIComponent(slug)}`);
+    const ls = j && j.livestream;
+    if (!ls || ls.is_live === false) return { live: false, cats: [] };
+    const cats = [...(ls.categories || []), ls.category].filter(Boolean).map((c) => Number(c.id));
+    return { live: true, cats };
+  }
+  let campaignsCache = { t: 0, list: [] };
+  async function activeCampaigns() {
+    if (Date.now() - campaignsCache.t < 10 * 60000 && campaignsCache.list.length) return campaignsCache.list;
+    const j = await getJSON(API + '/v1/drops/campaigns');
+    const list = (j.data || j || []).filter((c) => c && c.status === 'active');
+    campaignsCache = { t: Date.now(), list };
+    return list;
+  }
+  async function liveInCategory(catId) {
+    const j = await getJSON(`${API}/v1/livestreams?limit=24&sort=viewer_count_desc&category_id=${encodeURIComponent(catId)}`);
+    const list = ((j.data && j.data.livestreams) || []).filter((l) => l.channel && l.channel.slug);
+    // Prefer streams without the 18+ gate (already sorted by viewers within each group).
+    list.sort((a, b) => Number(!!a.is_mature) - Number(!!b.is_mature));
+    return list.map((l) => l.channel.slug.toLowerCase());
+  }
+  async function dropProgressText(campId) {
+    try {
+      const inv = await api('/v1/drops/progress');
+      let out = '';
+      walk(inv, (c) => {
+        if (String(c.id) !== String(campId) || !Array.isArray(c.rewards)) return;
+        out = c.rewards.map((r) => `${r.name} ${Math.floor(Math.min(1, Number(r.progress) || 0) * 100)}%${r.claimed ? ' ✓' : ''}`).join(' · ');
+      });
+      return out || '0% (starts counting after the first ~2 min)';
+    } catch { return getCookie('session_token') ? '' : 'log in to earn drops'; }
+  }
+  let afkStatus = 'Off';
+  let afkBusy = false;
+  function renderAfk() { const el = shadow?.querySelector('[data-afk]'); if (el) el.textContent = afkStatus; }
+  function applyAfk() {
+    if (!S.afk) { document.getElementById('kl-afk')?.remove(); return; }
+    addStyle(`
+      #video-player { visibility: hidden !important; }
+      #injected-channel-player::after {
+        content: "AFK farming · 160p · muted · video hidden  (Alt+K to change)";
+        position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+        color: #8b93a1; font: 600 14px/1.4 system-ui, sans-serif; pointer-events: none; z-index: 1;
+      }
+      ${S.afkHideChat ? '#channel-chatroom { display: none !important; }' : ''}
+    `, 'kl-afk');
+  }
+  // Light keep-alive: stay muted and playing, dismiss "still watching?" prompts.
+  function afkKeepAlive() {
+    if (!S.afk) return;
+    const v = document.querySelector('#video-player');
+    if (v) {
+      v.muted = true;
+      if (v.paused && v.readyState >= 2) v.play().catch(() => {});
+    }
+    for (const b of document.querySelectorAll('button')) {
+      if (b.offsetParent && /still (watching|here)|continue watching|keep watching|i'?m (still )?here/i.test(b.textContent)) b.click();
+    }
+  }
+  async function afkTick(start = false) {
+    if (!S.afk || afkBusy) return;
+    afkBusy = true;
+    try {
+      afkKeepAlive();
+      const cur = currentSlug();
+      let candidates = afkChannels();
+      let mustBeIn = null;  // channel whitelist for a campaign
+      let needCat = null;   // category a campaign requires
+      let camp = null;
+      if (S.afkCampaign) {
+        camp = (await activeCampaigns()).find((c) => String(c.id) === String(S.afkCampaign));
+        if (!camp) { afkStatus = 'That drop campaign has ended. Pick another in settings.'; return; }
+        const chans = (camp.channels || []).map((c) => (c.slug || '').toLowerCase()).filter(Boolean);
+        if (chans.length) { mustBeIn = chans; candidates = chans; } else {
+          needCat = Number(camp.category && camp.category.id);
+          candidates = await liveInCategory(needCat);
+        }
+      }
+      if (cur) {
+        const st = await channelState(cur).catch(() => ({ live: false, cats: [] }));
+        let ok = st.live;
+        if (ok && camp) ok = mustBeIn ? mustBeIn.includes(cur) : st.cats.includes(needCat);
+        else if (ok && start && candidates.length && !S.afkCampaign) ok = candidates.includes(cur);
+        if (ok) {
+          afkStatus = `Farming /${cur}` + (camp ? ` for "${camp.name}" · ${await dropProgressText(camp.id)}` : '') +
+            ` · checked ${new Date().toLocaleTimeString()}`;
+          return;
+        }
+        if (!S.afkSwitch && !start) {
+          afkStatus = st.live ? `/${cur} doesn't count for this drop (switching is off)` : `/${cur} is offline (switching is off)`;
+          return;
+        }
+      }
+      for (const s of candidates) {
+        if (s === cur) continue;
+        // Category lists come back live already; named channels need a check.
+        const st = needCat ? { live: true } : await channelState(s).catch(() => ({ live: false }));
+        if (st.live) {
+          afkStatus = `Switching to /${s}…`;
+          renderAfk();
+          record('AFK', `Switched to /${s}` + (camp ? ` for "${camp.name}"` : '') + (cur ? ` (left /${cur})` : ''));
+          location.assign('/' + s);
+          return;
+        }
+        await sleep(400);
+      }
+      afkStatus = camp
+        ? `No live channels count for "${camp.name}" right now · rechecking every 2 min`
+        : candidates.length ? `None of your ${candidates.length} channels are live · rechecking every 2 min`
+          : 'Open a live channel, or add channels / pick a drop in settings';
+    } catch (e) {
+      log('afk error', e);
+      afkStatus = 'AFK check failed, retrying in 2 min';
+    } finally {
+      afkBusy = false;
+      renderAfk();
+    }
+  }
   /* ------------------------------------------------------------------ *
    * Static (non-animated) emotes
    * ------------------------------------------------------------------ */
@@ -497,6 +746,34 @@
     `, 'kl-accent');
   }
   /* ------------------------------------------------------------------ *
+   * Hide Subscribe / Gift subs / Get KICKs buttons
+   * ------------------------------------------------------------------ */
+  const MONEY_TEXT = /^(subscribe|subscribed|resubscribe|gift( a)? subs?|gift sub(scription)?s?|gift|get kicks|buy kicks|send kicks|kicks)$/i;
+  const MONEY_ICON = /^(Gift|Kicks|KicksCoin|KickCoin)/;  // icon-only gift / KICKs buttons
+  function hideMoneyButtons() {
+    if (!S.hideMoney) return;
+    for (const b of document.querySelectorAll('button:not([data-kl-money]), a:not([data-kl-money])')) {
+      if (b.closest('#kl-host, .kl-menu')) continue;
+      const text = b.textContent.trim();
+      const label = b.getAttribute('aria-label') || '';
+      const tid = b.getAttribute('data-testid') || '';
+      const icon = (b.querySelector('svg[data-ds-icon]') || { getAttribute: () => '' }).getAttribute('data-ds-icon') || '';
+      if (/sub-button|gift|kicks/i.test(tid) || MONEY_TEXT.test(text) || MONEY_TEXT.test(label) ||
+          (MONEY_ICON.test(icon) && !text) || /^(gift|get|buy|send) (subs?|kicks)/i.test(label)) {
+        b.setAttribute('data-kl-money', '');
+      }
+    }
+  }
+  function applyMoney() {
+    if (S.hideMoney) {
+      addStyle('[data-kl-money]{display:none!important}', 'kl-money');
+      hideMoneyButtons();
+    } else {
+      document.getElementById('kl-money')?.remove();
+      document.querySelectorAll('[data-kl-money]').forEach((b) => b.removeAttribute('data-kl-money'));
+    }
+  }
+  /* ------------------------------------------------------------------ *
    * Performance CSS
    * ------------------------------------------------------------------ */
   function applyPerf() {
@@ -557,6 +834,7 @@
         .hmeta { color: #8b93a1; font-size: 11px; }
         .empty { color: #8b93a1; font-size: 13px; padding: 16px 0; text-align: center; }
         .row2 { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+        textarea { width: 100%; margin-top: 6px; background: #1b1f25; color: #e7e9ee; border: 1px solid #2a2f37; border-radius: 8px; padding: 8px; font: 13px/1.4 system-ui, sans-serif; resize: vertical; }
         .toast { background: #111418; color: #e7e9ee; border: 1px solid var(--acc); border-radius: 10px; padding: 10px 14px; font-size: 13px; box-shadow: 0 8px 24px rgba(0,0,0,.5); }
       </style>
       <div class="back" part="back">
@@ -575,10 +853,22 @@
           <p class="status" data-status></p>
           <h3>Chat</h3>
           <label class="row"><span>Static emotes<span class="sub">Freeze animated emotes on their first frame</span></span><input type="checkbox" data-k="staticEmotes"></label>
+          <label class="row"><span>Only show me + the streamer<span class="sub">Hides every other chatter · reload to apply</span></span><input type="checkbox" data-k="chatOnlyMe"></label>
+          <label class="row"><span>My username<span class="sub">Filled in automatically when detected</span></span><input type="text" data-k="myName" data-type="str" placeholder="your Kick name" style="width:150px;background:#1b1f25;color:#e7e9ee;border:1px solid #2a2f37;border-radius:8px;padding:6px 8px;font-size:13px"></label>
+          <label class="row"><span>Hide Subscribe, Gift subs and Get KICKs</span><input type="checkbox" data-k="hideMoney"></label>
           <h3>Theme</h3>
           <label class="row"><span>Custom accent color</span><input type="checkbox" data-k="accentOn"></label>
           <div class="colors" data-swatches></div>
           <label class="row"><span>Also recolor success greens</span><input type="checkbox" data-k="recolorAll"></label>
+          <h3>AFK watch-time farming</h3>
+          <label class="row"><span>AFK mode<span class="sub">160p, muted, video hidden · about 100 MB/hour · still counts as watching</span></span><input type="checkbox" data-k="afk"></label>
+          <label class="row"><span>Farm a drop<span class="sub">Only watches channels that count for it</span></span>
+            <select data-k="afkCampaign" data-type="str" style="max-width:190px"><option value="">None, use my list</option></select></label>
+          <textarea data-k="afkList" data-type="str" rows="3" placeholder="Channels to farm, one per line (e.g. xqc). Used when no drop is picked."></textarea>
+          <label class="row"><span>Switch when the stream ends<span class="sub">Or when it leaves the drop's category</span></span><input type="checkbox" data-k="afkSwitch"></label>
+          <label class="row"><span>Hide chat while AFK<span class="sub">Less CPU and fewer emote downloads</span></span><input type="checkbox" data-k="afkHideChat"></label>
+          <div class="row2"><button class="primary" data-act="afkstart">Start farming</button><button data-act="afkstop">Stop</button></div>
+          <p class="status" data-afk></p>
           <h3>Performance & privacy</h3>
           <label class="row"><span>Reduce animations & blur</span><input type="checkbox" data-k="reduceEffects"></label>
           <label class="row"><span>Block trackers in-page<span class="sub">Backup for uBlock Origin · reload to apply</span></span><input type="checkbox" data-k="blockTelemetry"></label>
@@ -618,12 +908,29 @@
     shadow.querySelectorAll('[data-k]').forEach((el) => {
       el.addEventListener('change', () => {
         const k = el.dataset.k;
-        S[k] = el.type === 'checkbox' ? el.checked : Number(el.value);
+        S[k] = el.type === 'checkbox' ? el.checked : el.dataset.type === 'str' ? el.value : Number(el.value);
         save();
         onSettingChanged(k);
       });
     });
     shadow.querySelector('[data-act=close]').onclick = closePanel;
+    shadow.querySelector('[data-act=afkstart]').onclick = () => {
+      S.afkList = shadow.querySelector('textarea[data-k=afkList]').value;
+      S.afkCampaign = shadow.querySelector('select[data-k=afkCampaign]').value;
+      S.afk = true;
+      save();
+      syncPanel();
+      onSettingChanged('afk');
+      afkStatus = 'Starting…';
+      renderAfk();
+      afkTick(true);
+    };
+    shadow.querySelector('[data-act=afkstop]').onclick = () => {
+      S.afk = false;
+      save();
+      syncPanel();
+      onSettingChanged('afk');
+    };
     shadow.querySelector('[data-act=claim]').onclick = () => runClaims(true);
     shadow.querySelector('[data-act=reset]').onclick = () => {
       Object.assign(S, DEFAULTS);
@@ -680,7 +987,29 @@
     if (el) el.textContent = claimStatus;
     if (shadow?.querySelector('.hist.open')) renderHistory();
   }
-  function openPanel() { ensureHost(); syncPanel(); shadow.querySelector('.back:not(.hist)').classList.add('open'); }
+  function openPanel() {
+    ensureHost();
+    syncPanel();
+    renderAfk();
+    populateCampaigns();
+    shadow.querySelector('.back:not(.hist)').classList.add('open');
+  }
+  async function populateCampaigns() {
+    const sel = shadow?.querySelector('select[data-k=afkCampaign]');
+    if (!sel) return;
+    try {
+      const list = await activeCampaigns();
+      const keep = String(S.afkCampaign || '');
+      sel.textContent = '';
+      sel.add(new Option('None, use my list', ''));
+      for (const c of list) {
+        const reward = (c.rewards || []).map((r) => r.name).join(', ');
+        sel.add(new Option(`${reward || c.name} · ${c.category ? c.category.name : 'any'} (${c.name})`.slice(0, 90), String(c.id)));
+      }
+      sel.value = keep;
+      if (sel.value !== keep) sel.value = '';
+    } catch (e) { log('campaigns', e); }
+  }
   function closePanel() { shadow?.querySelector('.back:not(.hist)').classList.remove('open'); }
   function openHistory() {
     ensureHost();
@@ -744,13 +1073,22 @@
   function onSettingChanged(k) {
     switch (k) {
       case 'autoQuality': case 'qualityCap':
-        try { sessionStorage.setItem('stream_quality', String(S.qualityCap || 1080)); } catch {}
+        seedQuality();
         if (S.autoQuality) ensureQuality(true);
         break;
+      case 'afk': case 'afkHideChat':
+        seedQuality();
+        applyAfk();
+        qDoneKey = '';
+        ensureQuality(true);
+        if (S.afk) afkTick(); else { afkStatus = 'Off'; renderAfk(); }
+        break;
+      case 'afkCampaign': case 'afkList': case 'afkSwitch': if (S.afk) afkTick(); break;
       case 'autoClaim': case 'claimEveryMin': scheduleClaims(); if (S.autoClaim) runClaims(); break;
       case 'staticEmotes': if (S.staticEmotes) freezeIn(document.body); else unfreezeAll(); break;
       case 'accentOn': case 'accent': case 'recolorAll': applyAccent(); if (shadow) paintPanelAccent(); break;
       case 'reduceEffects': applyPerf(); break;
+      case 'hideMoney': applyMoney(); break;
       default: break;
     }
   }
@@ -777,53 +1115,89 @@
     b.appendChild(badge);
     return b;
   }
-  // Floating button bar. It lives outside Kick's React tree (so Kick re-rendering its navbar
-  // can't remove it) and is positioned over the empty space right after the Kick logo.
-  const BAR_BTN = 'display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;border:0;border-radius:10px;background:transparent;color:#e7e9ee;cursor:pointer;padding:0;';
-  let bar = null;
-  function topNav() {
-    return [...document.querySelectorAll('nav')].find((n) => {
-      const r = n.getBoundingClientRect();
-      return r.width > 200 && r.height > 20 && r.top > -4 && r.top < 8;
-    });
+  // Kick Lite entries inside Kick's own chat settings menu (the gear next to the chat box).
+  function chatGear() {
+    return document.querySelector('button[aria-label="Chat Settings"]') ||
+      [...document.querySelectorAll('button')].find((b) => b.querySelector('svg[data-ds-icon="Settings"]') &&
+        b.closest('[class*="chatroom"], [id*="chatroom"]'));
   }
+  const OPEN_SEL = '[role="dialog"][data-state="open"], [role="menu"][data-state="open"], [data-radix-popper-content-wrapper]';
+  let openBefore = new Set();
+  document.addEventListener('pointerdown', (e) => {
+    const g = chatGear();
+    if (g && g.contains(e.target)) openBefore = new Set(document.querySelectorAll(OPEN_SEL));
+  }, true);
+  document.addEventListener('click', (e) => {
+    const g = chatGear();
+    if (!g || !g.contains(e.target)) return;
+    const t0 = Date.now();
+    (function look() {
+      const box = [...document.querySelectorAll(OPEN_SEL)].find((el) => !openBefore.has(el) &&
+        !el.matches('[data-testid="auth-modal"]') && !el.querySelector('[data-testid="auth-modal"]') &&
+        el.getBoundingClientRect().width > 0);
+      if (box) return keepInjected(box);
+      if (Date.now() - t0 < 2000) setTimeout(look, 60);
+    })();
+  }, true);
+  function keepInjected(box) {
+    injectMenu(box);
+    const iv = setInterval(() => {
+      if (!box.isConnected || box.getAttribute('data-state') === 'closed') { clearInterval(iv); return; }
+      injectMenu(box);
+    }, 300);
+  }
+  function closeKickMenu() {
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+  }
+  function injectMenu(box) {
+    if (box.querySelector('.kl-menu')) return;
+    const rows = [...box.querySelectorAll('button, a, label, [role^="menuitem"], [role="switch"]')]
+      .filter((el) => el.getBoundingClientRect().width > 0);
+    let row = rows[rows.length - 1];
+    while (row && row.parentElement && row.parentElement !== box && row.parentElement.children.length === 1) row = row.parentElement;
+    const parent = row ? row.parentElement : box;
+    const sec = document.createElement('div');
+    sec.className = 'kl-menu';
+    sec.style.cssText = 'display:flex;flex-direction:column;gap:2px;margin-top:6px;padding-top:6px;border-top:1px solid rgba(255,255,255,.1);';
+    const mkRow = (icon, label, fn, withBadge) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.style.cssText = 'display:flex;align-items:center;gap:10px;width:100%;padding:8px 10px;border:0;border-radius:8px;background:transparent;color:inherit;font:inherit;font-size:14px;font-weight:600;text-align:left;cursor:pointer;';
+      b.innerHTML = icon.replace('width="20" height="20"', 'width="18" height="18"');
+      const span = document.createElement('span');
+      span.style.flex = '1';
+      span.textContent = label;
+      b.appendChild(span);
+      if (withBadge) {
+        const s = document.createElement('span');
+        s.className = 'kl-hist-badge';
+        s.style.cssText = BADGE_CSS.replace('position:absolute;top:2px;right:2px;', 'position:static;');
+        b.appendChild(s);
+      }
+      b.addEventListener('mouseenter', () => { b.style.background = 'rgba(255,255,255,.08)'; });
+      b.addEventListener('mouseleave', () => { b.style.background = 'transparent'; });
+      b.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        closeKickMenu();
+        setTimeout(fn, 80); // let Kick's menu release focus/pointer locks first
+      });
+      return b;
+    };
+    sec.append(mkRow(GEAR, 'Kick Lite settings', openPanel), mkRow(GIFT, 'Claim history', openHistory, true));
+    parent.appendChild(sec);
+    updateBadges();
+  }
+  // Red badge on Kick's chat gear when there are new claims.
   function ensureNavButton() {
-    if (!document.body) return;
-    if (!bar || !bar.isConnected) {
-      bar = document.createElement('div');
-      bar.id = 'kl-bar';
-      const h = historyBtn('');
-      const g = makeBtn('kl-gear', GEAR, 'Kick Lite settings (Alt+K)', openPanel, '');
-      for (const b of [h, g]) {
-        b.style.cssText += BAR_BTN;
-        b.addEventListener('mouseenter', () => { b.style.background = 'rgba(255,255,255,.1)'; });
-        b.addEventListener('mouseleave', () => { b.style.background = 'transparent'; });
-      }
-      bar.append(h, g);
-      document.documentElement.appendChild(bar);
-      updateBadges();
-    }
-    positionBar();
-  }
-  function positionBar() {
-    if (!bar) return;
-    const base = 'position:fixed;z-index:2147483640;display:flex;gap:4px;align-items:center;';
-    const theatre = document.fullscreenElement || document.querySelector('[data-theatre="true"]');
-    const nav = !theatre && topNav();
-    const kids = nav ? [...nav.children].filter((c) => { const r = c.getBoundingClientRect(); return r.width > 0 && r.height > 0; }) : [];
-    if (kids.length) {
-      const nr = nav.getBoundingClientRect();
-      const lr = kids[0].getBoundingClientRect();
-      const next = kids[1] && kids[1].getBoundingClientRect();
-      const left = Math.round(lr.right + 12);
-      if (!next || left + 80 <= next.left) {
-        bar.style.cssText = base + `top:${Math.round(nr.top + (nr.height - 36) / 2)}px;left:${left}px;`;
-        return;
-      }
-    }
-    // No usable top bar (theatre mode, fullscreen, very narrow window): small corner pill.
-    bar.style.cssText = base + (document.fullscreenElement ? 'display:none;' :
-      'left:12px;bottom:12px;padding:2px;background:#111418;border:1px solid #2a2f37;border-radius:12px;opacity:.85;');
+    const g = chatGear();
+    if (!g || g.querySelector(':scope > .kl-hist-badge')) return;
+    g.style.position = 'relative';
+    const s = document.createElement('span');
+    s.className = 'kl-hist-badge';
+    s.style.cssText = BADGE_CSS.replace('top:2px;right:2px;', 'top:-4px;right:-4px;');
+    g.appendChild(s);
+    updateBadges();
   }
   window.addEventListener('keydown', (e) => {
     if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyK') { e.preventDefault(); openPanel(); }
@@ -843,14 +1217,26 @@
           if (S.staticEmotes && m.target.matches?.(EMOTE_SEL)) freeze(m.target);
           continue;
         }
-        for (const n of m.addedNodes) if (n.nodeType === 1) freezeIn(n);
+        for (const n of m.addedNodes) {
+          if (n.nodeType !== 1) continue;
+          freezeIn(n);
+          if (S.chatOnlyMe) {
+            hideChatRow(n);
+            if (n.querySelectorAll) n.querySelectorAll('[data-index]').forEach(hideChatRow);
+          }
+        }
       }
     }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
-    setInterval(ensureNavButton, 1000);
+    setInterval(ensureNavButton, 1500);
+    detectMyName();
+    applyMoney();
+    setInterval(hideMoneyButtons, 1500);
+    applyAfk();
+    setInterval(afkKeepAlive, 30000);
+    setInterval(() => afkTick(), 120000);
+    setTimeout(() => afkTick(), 10000);
     // Safety sweep for emotes React swapped in without a mutation we caught.
     setInterval(() => { if (S.staticEmotes) document.querySelectorAll(EMOTE_SEL).forEach(freeze); }, 3000);
-    window.addEventListener('resize', positionBar);
-    document.addEventListener('fullscreenchange', positionBar);
   });
   window.addEventListener('load', () => { greenVars = null; applyAccent(); });
   window.addEventListener('kl:nav', () => setTimeout(() => { ensureNavButton(); if (S.accentOn && !greenVars?.length) { greenVars = null; applyAccent(); } }, 800));
