@@ -40,16 +40,27 @@
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const onReady = (fn) => (document.readyState === 'loading'
     ? document.addEventListener('DOMContentLoaded', fn, { once: true }) : fn());
+  // Styles live directly under <html>, not <head>: Kick's React/Next.js rebuilds <head> while you
+  // browse, which used to wipe them until a refresh. A watchdog restores any that still go missing.
+  const keptStyles = new Map();
   function addStyle(css, id) {
     let el = id && document.getElementById(id);
     if (!el) {
       el = document.createElement('style');
       if (id) el.id = id;
-      (document.head || document.documentElement).appendChild(el);
+      document.documentElement.appendChild(el);
     }
     el.textContent = css;
+    if (id) keptStyles.set(id, el);
     return el;
   }
+  function dropStyle(id) {
+    keptStyles.delete(id);
+    document.getElementById(id)?.remove();
+  }
+  setInterval(() => {
+    for (const [id, el] of keptStyles) if (!el.isConnected) document.documentElement.appendChild(el);
+  }, 1000);
   /* ------------------------------------------------------------------ *
    * Telemetry blocking (runs at document-start, before Kick's code)
    * uBlock Origin does the heavy lifting; this catches anything it misses.
@@ -304,7 +315,7 @@
       log('quality error', e);
     } finally {
       await sleep(250);
-      hide.remove();
+      dropStyle('kl-qhide');
       if (focusBack && focusBack !== document.body && document.contains(focusBack)) {
         try { focusBack.focus({ preventScroll: true }); } catch {}
       }
@@ -525,7 +536,7 @@
   let afkBusy = false;
   function renderAfk() { const el = shadow?.querySelector('[data-afk]'); if (el) el.textContent = afkStatus; }
   function applyAfk() {
-    if (!S.afk) { document.getElementById('kl-afk')?.remove(); return; }
+    if (!S.afk) { dropStyle('kl-afk'); return; }
     addStyle(`
       #video-player { visibility: hidden !important; }
       #injected-channel-player::after {
@@ -716,8 +727,7 @@
     return out;
   }
   function applyAccent() {
-    const el = document.getElementById('kl-accent');
-    if (!S.accentOn) { el?.remove(); return; }
+    if (!S.accentOn) { dropStyle('kl-accent'); return; }
     if (!document.documentElement || !document.styleSheets.length) return;
     if (!greenVars || !greenVars.length) greenVars = scanGreenVars();
     const target = toHex(S.accent) || KICK_GREEN;
@@ -769,7 +779,7 @@
       addStyle('[data-kl-money]{display:none!important}', 'kl-money');
       hideMoneyButtons();
     } else {
-      document.getElementById('kl-money')?.remove();
+      dropStyle('kl-money');
       document.querySelectorAll('[data-kl-money]').forEach((b) => b.removeAttribute('data-kl-money'));
     }
   }
@@ -777,7 +787,7 @@
    * Performance CSS
    * ------------------------------------------------------------------ */
   function applyPerf() {
-    if (!S.reduceEffects) { document.getElementById('kl-perf')?.remove(); return; }
+    if (!S.reduceEffects) { dropStyle('kl-perf'); return; }
     addStyle(`
       *, *::before, *::after {
         animation-duration: .001ms !important; animation-delay: 0s !important;
@@ -1188,16 +1198,45 @@
     parent.appendChild(sec);
     updateBadges();
   }
-  // Red badge on Kick's chat gear when there are new claims.
+  // Gift + gear buttons docked just left of Kick's chat gear (bottom right of the chat).
+  // The dock is a fixed overlay outside Kick's React tree, so re-renders can't remove it.
+  // With no chat on screen (AFK hides it, home page, etc.) it sits in the bottom-left corner.
+  let dock = null;
   function ensureNavButton() {
+    if (!document.body) return;
+    if (!dock || !dock.isConnected) {
+      dock = document.createElement('div');
+      dock.id = 'kl-dock';
+      const h = historyBtn('');
+      const g = makeBtn('kl-gear', GEAR, 'Kick Lite settings (Alt+K)', openPanel, '');
+      for (const b of [h, g]) {
+        b.addEventListener('mouseenter', () => { b.style.background = 'rgba(255,255,255,.1)'; });
+        b.addEventListener('mouseleave', () => { b.style.background = 'transparent'; });
+      }
+      dock.append(h, g);
+      document.documentElement.appendChild(dock);
+      updateBadges();
+    }
+    positionDock();
+  }
+  function positionDock() {
+    if (!dock) return;
+    const btnCss = (size) => `display:inline-flex;align-items:center;justify-content:center;width:${size}px;height:${size}px;` +
+      'border:0;border-radius:8px;background:transparent;color:#e7e9ee;cursor:pointer;padding:0;position:relative;';
+    if (document.fullscreenElement) { dock.style.display = 'none'; return; }
     const g = chatGear();
-    if (!g || g.querySelector(':scope > .kl-hist-badge')) return;
-    g.style.position = 'relative';
-    const s = document.createElement('span');
-    s.className = 'kl-hist-badge';
-    s.style.cssText = BADGE_CSS.replace('top:2px;right:2px;', 'top:-4px;right:-4px;');
-    g.appendChild(s);
-    updateBadges();
+    const r = g && g.getBoundingClientRect();
+    const onScreen = r && r.width > 0 && r.height > 0 && r.top >= 0 && r.bottom <= innerHeight && r.left >= 0;
+    if (onScreen) {
+      const size = Math.max(28, Math.min(40, Math.round(r.height)));
+      dock.style.cssText = `position:fixed;z-index:2147483640;display:flex;gap:2px;align-items:center;` +
+        `top:${Math.round(r.top + (r.height - size) / 2)}px;left:${Math.round(r.left - size * 2 - 6)}px;`;
+      for (const b of dock.children) b.style.cssText = btnCss(size);
+    } else {
+      dock.style.cssText = 'position:fixed;z-index:2147483640;display:flex;gap:2px;align-items:center;left:12px;bottom:12px;' +
+        'padding:2px;background:#111418;border:1px solid #2a2f37;border-radius:12px;opacity:.9;';
+      for (const b of dock.children) b.style.cssText = btnCss(34);
+    }
   }
   window.addEventListener('keydown', (e) => {
     if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyK') { e.preventDefault(); openPanel(); }
@@ -1227,7 +1266,9 @@
         }
       }
     }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
-    setInterval(ensureNavButton, 1500);
+    setInterval(ensureNavButton, 500);
+    window.addEventListener('resize', positionDock);
+    document.addEventListener('fullscreenchange', positionDock);
     detectMyName();
     applyMoney();
     setInterval(hideMoneyButtons, 1500);
