@@ -1,11 +1,9 @@
 /// user-kick-lite.js
-// Kick Lite as a uBlock Origin user scriptlet. Filter: kick.com##+js(user-kick-lite.js)
-
+/// alias user-kick-lite
 (() => {
   'use strict';
   if (window.__kickLite) return;
   window.__kickLite = true;
-
   /* ------------------------------------------------------------------ *
    * Settings
    * ------------------------------------------------------------------ */
@@ -34,7 +32,6 @@
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const onReady = (fn) => (document.readyState === 'loading'
     ? document.addEventListener('DOMContentLoaded', fn, { once: true }) : fn());
-
   function addStyle(css, id) {
     let el = id && document.getElementById(id);
     if (!el) {
@@ -45,7 +42,6 @@
     el.textContent = css;
     return el;
   }
-
   /* ------------------------------------------------------------------ *
    * Telemetry blocking (runs at document-start, before Kick's code)
    * uBlock Origin does the heavy lifting; this catches anything it misses.
@@ -68,7 +64,6 @@
     const u = String(url);
     return TRACKER_RE.test(u) || (S.blockStripe && STRIPE_RE.test(u));
   };
-
   if (S.blockTelemetry) {
     const fail = (el, url) => {
       log('blocked', url);
@@ -96,7 +91,6 @@
       navigator.sendBeacon = (url, data) => (isBlocked(url) ? true : beacon(url, data));
     }
   }
-
   /* ------------------------------------------------------------------ *
    * SPA navigation events
    * ------------------------------------------------------------------ */
@@ -109,20 +103,17 @@
     };
   }
   window.addEventListener('popstate', () => window.dispatchEvent(new Event('kl:nav')));
-
   /* ------------------------------------------------------------------ *
    * Auto highest quality
    * ------------------------------------------------------------------ */
   // Kick stores the per-tab choice in sessionStorage as the height ("1080", "720", ...).
   try { if (S.autoQuality) sessionStorage.setItem('stream_quality', String(S.qualityCap || 1080)); } catch {}
-
   const parseQ = (t) => {
     const m = /(\d{3,4})p(\d{2,3})?/i.exec(t || '');
     return m ? { h: +m[1], fps: +(m[2] || 30) } : null;
   };
   let qBusy = false;
   let qDoneKey = '';
-
   function waitFor(fn, timeout = 1500, step = 50) {
     return new Promise((resolve) => {
       const t0 = Date.now();
@@ -133,7 +124,6 @@
       })();
     });
   }
-
   async function ensureQuality(force = false) {
     if (!S.autoQuality || qBusy) return;
     const video = document.querySelector('#video-player') || document.querySelector('#injected-channel-player video');
@@ -142,7 +132,6 @@
     if (!player) return;
     const key = location.pathname + '|' + (video.currentSrc || '');
     if (!force && key === qDoneKey) return;
-
     qBusy = true;
     const focusBack = document.activeElement;
     // Hide Kick's menu (desktop dropdown) / drawer (narrow layout) while we operate it.
@@ -213,13 +202,11 @@
       qBusy = false;
     }
   }
-
   let qTimer = 0;
   const queueQuality = (force) => { clearTimeout(qTimer); qTimer = setTimeout(() => ensureQuality(force), 1500); };
   document.addEventListener('playing', (e) => { if (e.target?.id === 'video-player') queueQuality(false); }, true);
   window.addEventListener('kl:nav', () => { qDoneKey = ''; queueQuality(false); });
   setInterval(() => ensureQuality(false), 20000);
-
   /* ------------------------------------------------------------------ *
    * Stop autoplay previews on listing pages (saves a lot of CPU/GPU)
    * ------------------------------------------------------------------ */
@@ -234,7 +221,6 @@
     // Decorative looping videos (reward/streak animations etc.)
     if (S.reduceEffects && v.id !== 'video-player' && v.loop && !v.closest('#injected-channel-player')) v.pause();
   }, true);
-
   /* ------------------------------------------------------------------ *
    * Auto-claim: drops + daily / weekly challenges
    * ------------------------------------------------------------------ */
@@ -278,14 +264,12 @@
     const seen = Number(localStorage.getItem(HSEEN) || 0);
     return readHistory().filter((e) => e.ok && e.t > seen).length;
   };
-
   function walk(o, fn, seen = new Set()) {
     if (!o || typeof o !== 'object' || seen.has(o)) return;
     seen.add(o);
     fn(o);
     for (const v of Object.values(o)) walk(v, fn, seen);
   }
-
   async function claimDrops() {
     const inv = await api('/v1/drops/progress');
     const todo = [];
@@ -309,7 +293,6 @@
     }
     return n;
   }
-
   async function claimChallenges() {
     const found = new Map();
     for (const q of ['', '?recurrence=daily', '?recurrence=weekly']) {
@@ -335,7 +318,6 @@
     }
     return n;
   }
-
   // Fallback: click any visible "Claim" button Kick renders (chat drop banner, reward popovers).
   function clickClaimButtons() {
     let n = 0;
@@ -350,7 +332,6 @@
     }
     return n;
   }
-
   let claimStatus = 'Not run yet';
   let claiming = false;
   async function runClaims(manual = false) {
@@ -377,7 +358,6 @@
     claimTimer = setInterval(runClaims, Math.max(1, S.claimEveryMin) * 60000);
   }
   onReady(() => { setTimeout(runClaims, 8000); scheduleClaims(); });
-
   /* ------------------------------------------------------------------ *
    * Static (non-animated) emotes
    * ------------------------------------------------------------------ */
@@ -419,7 +399,6 @@
       if (img.getAttribute('src')?.startsWith('blob:')) img.src = img.dataset.klOrig;
     });
   }
-
   /* ------------------------------------------------------------------ *
    * Accent color (replaces Kick green everywhere)
    * ------------------------------------------------------------------ */
@@ -452,7 +431,6 @@
       .map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
     return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
   };
-
   let greenVars = null;
   function scanGreenVars() {
     const cs = getComputedStyle(document.documentElement);
@@ -497,7 +475,6 @@
       ::selection { background: ${target}; color: ${fg}; }
     `, 'kl-accent');
   }
-
   /* ------------------------------------------------------------------ *
    * Performance CSS
    * ------------------------------------------------------------------ */
@@ -514,13 +491,11 @@
       [id^="div-gpt-ad"], iframe[id^="google_ads_iframe"] { display: none !important; }
     `, 'kl-perf');
   }
-
   /* ------------------------------------------------------------------ *
    * Settings panel (Shadow DOM so Kick's CSS can't touch it)
    * ------------------------------------------------------------------ */
   let host, shadow, toastBox;
   const SWATCHES = ['#53fc18', '#00e1ff', '#3b82f6', '#8b5cf6', '#ff4fd8', '#ff3b3b', '#ff8a00', '#ffd400', '#ffffff'];
-
   function ensureHost() {
     if (host && document.documentElement.contains(host)) return;
     host = document.createElement('div');
@@ -566,33 +541,27 @@
       <div class="back" part="back">
         <div class="panel" role="dialog" aria-label="Kick Lite settings">
           <h2>Kick Lite <button class="x" data-act="close" aria-label="Close">×</button></h2>
-
           <h3>Video</h3>
           <label class="row"><span>Auto-select highest quality</span><input type="checkbox" data-k="autoQuality"></label>
           <label class="row"><span>Max quality</span>
             <select data-k="qualityCap"><option value="0">Best available</option><option value="1080">1080p</option><option value="720">720p</option><option value="480">480p</option><option value="360">360p</option></select></label>
           <label class="row"><span>Stop autoplay previews<span class="sub">Home, browse and category pages</span></span><input type="checkbox" data-k="stopPreviews"></label>
-
           <h3>Rewards</h3>
           <label class="row"><span>Auto-claim drops + daily/weekly rewards</span><input type="checkbox" data-k="autoClaim"></label>
           <label class="row"><span>Check every</span>
             <select data-k="claimEveryMin"><option value="2">2 min</option><option value="5">5 min</option><option value="10">10 min</option><option value="15">15 min</option><option value="30">30 min</option></select></label>
           <div class="row2"><button data-act="claim">Claim now</button><button data-act="history">Claim history</button></div>
           <p class="status" data-status></p>
-
           <h3>Chat</h3>
           <label class="row"><span>Static emotes<span class="sub">Freeze animated emotes on their first frame</span></span><input type="checkbox" data-k="staticEmotes"></label>
-
           <h3>Theme</h3>
           <label class="row"><span>Custom accent color</span><input type="checkbox" data-k="accentOn"></label>
           <div class="colors" data-swatches></div>
           <label class="row"><span>Also recolor success greens</span><input type="checkbox" data-k="recolorAll"></label>
-
           <h3>Performance & privacy</h3>
           <label class="row"><span>Reduce animations & blur</span><input type="checkbox" data-k="reduceEffects"></label>
           <label class="row"><span>Block trackers in-page<span class="sub">Backup for uBlock Origin · reload to apply</span></span><input type="checkbox" data-k="blockTelemetry"></label>
           <label class="row"><span>Block Stripe<span class="sub">Breaks buying subs/Kicks · reload to apply</span></span><input type="checkbox" data-k="blockStripe"></label>
-
           <div class="foot"><span>Alt+K opens this panel</span><button data-act="reset">Reset all</button></div>
         </div>
       </div>
@@ -625,7 +594,6 @@
       renderHistory();
       updateBadges();
     };
-
     shadow.querySelectorAll('[data-k]').forEach((el) => {
       el.addEventListener('change', () => {
         const k = el.dataset.k;
@@ -644,7 +612,6 @@
     };
     syncPanel();
   }
-
   function renderSwatches() {
     const box = shadow.querySelector('[data-swatches]');
     box.innerHTML = '';
@@ -694,7 +661,6 @@
   }
   function openPanel() { ensureHost(); syncPanel(); shadow.querySelector('.back:not(.hist)').classList.add('open'); }
   function closePanel() { shadow?.querySelector('.back:not(.hist)').classList.remove('open'); }
-
   function openHistory() {
     ensureHost();
     paintPanelAccent();
@@ -744,7 +710,6 @@
       b.style.display = n ? 'flex' : 'none';
     });
   }
-
   function toast(msg) {
     log(msg);
     if (!document.documentElement) return;
@@ -755,7 +720,6 @@
     toastBox.appendChild(t);
     setTimeout(() => t.remove(), 5000);
   }
-
   function onSettingChanged(k) {
     switch (k) {
       case 'autoQuality': case 'qualityCap':
@@ -769,7 +733,6 @@
       default: break;
     }
   }
-
   // Gear button in Kick's top bar (falls back to a small floating button).
   const GEAR = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
   const GIFT = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="8" width="18" height="4" rx="1"/><path d="M12 8v13"/><path d="M19 12v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-7"/><path d="M7.5 8a2.5 2.5 0 0 1 0-5C10 3 12 8 12 8s2-5 4.5-5a2.5 2.5 0 0 1 0 5"/></svg>';
@@ -819,7 +782,6 @@
   window.addEventListener('keydown', (e) => {
     if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyK') { e.preventDefault(); openPanel(); }
   }, true);
-
   /* ------------------------------------------------------------------ *
    * Boot
    * ------------------------------------------------------------------ */
