@@ -777,14 +777,23 @@
     return out;
   }
   let navFailed = false;
+  let navMisses = 0;
   const ICON_BTN_STYLE = 'display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;flex:none;border:0;border-radius:8px;background:transparent;color:inherit;cursor:pointer;';
   function ensureNavButton() {
     // If a previous attempt put the buttons somewhere invisible, drop them and use the corner instead.
     const placed = [...document.querySelectorAll('nav .kl-gear')];
-    if (placed.length && !placed.some(isShown)) {
-      document.querySelectorAll('nav .kl-gear, nav .kl-hist').forEach((b) => b.remove());
-      navFailed = true;
-    }
+    const reachable = (b) => {
+      if (!isShown(b)) return false;
+      const r = b.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return !!hit && (b.contains(hit) || hit.contains(b));
+    };
+    if (placed.length && !placed.some(reachable)) {
+      if (++navMisses >= 2) {
+        document.querySelectorAll('nav .kl-gear, nav .kl-hist').forEach((b) => b.remove());
+        navFailed = true;
+      }
+    } else navMisses = 0;
     const anchors = navFailed ? [] : navClusters();
     for (const c of anchors) {
       if (c.querySelector(':scope > .kl-gear')) continue;
