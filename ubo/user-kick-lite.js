@@ -757,15 +757,35 @@
     return b;
   }
   // Right-hand button cluster of whichever top navbar is visible (works logged in and out).
+  const isShown = (el) => {
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 4 || r.height < 4 || r.right <= 0 || r.left >= innerWidth || r.bottom <= 0 || r.top >= innerHeight) return false;
+    const cs = getComputedStyle(el);
+    return cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity) > 0.05;
+  };
+  // Rightmost visible group of buttons in the visible top navbar.
   function navClusters() {
-    return [...document.querySelectorAll('nav')].filter((n) => {
+    const out = [];
+    for (const n of document.querySelectorAll('nav')) {
       const r = n.getBoundingClientRect();
-      return r.width > 0 && r.height > 0 && r.top < 8;
-    }).map((n) => n.lastElementChild).filter((c) => c && c.querySelector('button, a'));
+      if (!(r.width > 0 && r.height > 0 && r.top < 8)) continue;
+      const groups = [...n.children].filter((c) => isShown(c) && [...c.querySelectorAll('button, a')].some(isShown));
+      groups.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
+      if (groups[0]) out.push(groups[0]);
+    }
+    return out;
   }
+  let navFailed = false;
   const ICON_BTN_STYLE = 'display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;flex:none;border:0;border-radius:8px;background:transparent;color:inherit;cursor:pointer;';
   function ensureNavButton() {
-    const anchors = navClusters();
+    // If a previous attempt put the buttons somewhere invisible, drop them and use the corner instead.
+    const placed = [...document.querySelectorAll('nav .kl-gear')];
+    if (placed.length && !placed.some(isShown)) {
+      document.querySelectorAll('nav .kl-gear, nav .kl-hist').forEach((b) => b.remove());
+      navFailed = true;
+    }
+    const anchors = navFailed ? [] : navClusters();
     for (const c of anchors) {
       if (c.querySelector(':scope > .kl-gear')) continue;
       // Borrow the look of one of Kick's own icon-only buttons when there is one.
