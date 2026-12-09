@@ -361,7 +361,11 @@
   /* ------------------------------------------------------------------ *
    * Static (non-animated) emotes
    * ------------------------------------------------------------------ */
-  const EMOTE_SEL = 'img[src*="files.kick.com/emotes/"]';
+  // Emotes (chat, picker, tooltips) and animated sub badges. Files are sniffed, so static ones are left alone.
+  const EMOTE_SEL = [
+    'img[src*="/emotes/"]', 'img[srcset*="/emotes/"]',
+    'img[src*="channel_subscriber_badges"]', 'img[srcset*="channel_subscriber_badges"]',
+  ].join(',');
   const stills = new Map();
   function stillOf(url) {
     if (!stills.has(url)) {
@@ -369,7 +373,15 @@
         const r = await fetch(url, { mode: 'cors', credentials: 'omit' });
         if (!r.ok) return null;
         const blob = await r.blob();
-        if (!/gif|webp|apng/i.test(blob.type)) return null; // already static
+        // Kick's Content-Type is unreliable (animated PNGs come as binary/octet-stream),
+        // so look at the file's own bytes to decide whether it can animate.
+        const head = new Uint8Array(await blob.slice(0, 65536).arrayBuffer());
+        const ascii = String.fromCharCode.apply(null, head.subarray(0, 4096));
+        const isGif = ascii.startsWith('GIF8');
+        const isWebp = ascii.startsWith('RIFF') && ascii.slice(8, 12) === 'WEBP' && ascii.includes('ANIM');
+        const isApng = ascii.startsWith('\x89PNG') && ascii.includes('acTL');
+        const isAvifSeq = ascii.slice(4, 12) === 'ftypavis';
+        if (!isGif && !isWebp && !isApng && !isAvifSeq) return null; // already static
         const bmp = await createImageBitmap(blob);           // first frame only
         const c = document.createElement('canvas');
         c.width = bmp.width;
@@ -383,11 +395,18 @@
     return stills.get(url);
   }
   async function freeze(img) {
-    const src = img.getAttribute('src');
-    if (!src || src.startsWith('blob:')) return;
+    const srcset = img.getAttribute('srcset') || '';
+    const srcAttr = img.getAttribute('src') || '';
+    if (srcAttr.startsWith('blob:')) return;
+    const src = srcAttr || srcset.trim().split(/\s+/)[0];
+    if (!src || !/^https?:/.test(src)) return;
     img.dataset.klOrig = src;
     const still = await stillOf(src);
-    if (still && S.staticEmotes && img.getAttribute('src') === src) img.src = still;
+    // Skip if the element was reused for something else while we worked.
+    if (!still || !S.staticEmotes ||
+        (img.getAttribute('src') || '') !== srcAttr || (img.getAttribute('srcset') || '') !== srcset) return;
+    if (srcset) { img.dataset.klSrcset = srcset; img.removeAttribute('srcset'); }
+    img.src = still;
   }
   function freezeIn(root) {
     if (!S.staticEmotes) return;
@@ -396,7 +415,9 @@
   }
   function unfreezeAll() {
     document.querySelectorAll('img[data-kl-orig]').forEach((img) => {
-      if (img.getAttribute('src')?.startsWith('blob:')) img.src = img.dataset.klOrig;
+      if (!img.getAttribute('src')?.startsWith('blob:')) return;
+      if (img.dataset.klSrcset) { img.setAttribute('srcset', img.dataset.klSrcset); delete img.dataset.klSrcset; }
+      img.src = img.dataset.klOrig;
     });
   }
   /* ------------------------------------------------------------------ *
@@ -756,71 +777,53 @@
     b.appendChild(badge);
     return b;
   }
-  // Right-hand button cluster of whichever top navbar is visible (works logged in and out).
-  const isShown = (el) => {
-    if (!el || !el.isConnected) return false;
-    const r = el.getBoundingClientRect();
-    if (r.width < 4 || r.height < 4 || r.right <= 0 || r.left >= innerWidth || r.bottom <= 0 || r.top >= innerHeight) return false;
-    const cs = getComputedStyle(el);
-    return cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity) > 0.05;
-  };
-  // Rightmost visible group of buttons in the visible top navbar.
-  function navClusters() {
-    const out = [];
-    for (const n of document.querySelectorAll('nav')) {
+  // Floating button bar. It lives outside Kick's React tree (so Kick re-rendering its navbar
+  // can't remove it) and is positioned over the empty space right after the Kick logo.
+  const BAR_BTN = 'display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;border:0;border-radius:10px;background:transparent;color:#e7e9ee;cursor:pointer;padding:0;';
+  let bar = null;
+  function topNav() {
+    return [...document.querySelectorAll('nav')].find((n) => {
       const r = n.getBoundingClientRect();
-      if (!(r.width > 0 && r.height > 0 && r.top < 8)) continue;
-      const groups = [...n.children].filter((c) => isShown(c) && [...c.querySelectorAll('button, a')].some(isShown));
-      groups.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
-      if (groups[0]) out.push(groups[0]);
-    }
-    return out;
+      return r.width > 200 && r.height > 20 && r.top > -4 && r.top < 8;
+    });
   }
-  let navFailed = false;
-  let navMisses = 0;
-  const ICON_BTN_STYLE = 'display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;flex:none;border:0;border-radius:8px;background:transparent;color:inherit;cursor:pointer;';
   function ensureNavButton() {
-    // If a previous attempt put the buttons somewhere invisible, drop them and use the corner instead.
-    const placed = [...document.querySelectorAll('nav .kl-gear')];
-    const reachable = (b) => {
-      if (!isShown(b)) return false;
-      const r = b.getBoundingClientRect();
-      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-      return !!hit && (b.contains(hit) || hit.contains(b));
-    };
-    if (placed.length && !placed.some(reachable)) {
-      if (++navMisses >= 2) {
-        document.querySelectorAll('nav .kl-gear, nav .kl-hist').forEach((b) => b.remove());
-        navFailed = true;
-      }
-    } else navMisses = 0;
-    const anchors = navFailed ? [] : navClusters();
-    for (const c of anchors) {
-      if (c.querySelector(':scope > .kl-gear')) continue;
-      // Borrow the look of one of Kick's own icon-only buttons when there is one.
-      const tpl = [...c.querySelectorAll(':scope > button')]
-        .find((b) => b.querySelector('svg') && !b.textContent.trim() && !/kl-/.test(b.className));
-      const h = historyBtn(tpl ? tpl.className : '');
-      const g = makeBtn('kl-gear', GEAR, 'Kick Lite settings (Alt+K)', openPanel, tpl ? tpl.className : '');
-      if (!tpl) { h.style.cssText += ICON_BTN_STYLE; g.style.cssText += ICON_BTN_STYLE; }
-      c.insertBefore(g, c.firstChild);
-      c.insertBefore(h, g);
-      updateBadges();
-    }
-    let fab = document.getElementById('kl-fab');
-    if (!anchors.length && !fab && document.body) {
-      fab = document.createElement('div');
-      fab.id = 'kl-fab';
-      fab.style.cssText = 'position:fixed;left:12px;bottom:12px;z-index:2147483645;display:flex;gap:6px;opacity:.8';
-      const style = 'width:36px;height:36px;border-radius:50%;border:1px solid #2a2f37;background:#111418;color:#e7e9ee;display:flex;align-items:center;justify-content:center;cursor:pointer;';
+    if (!document.body) return;
+    if (!bar || !bar.isConnected) {
+      bar = document.createElement('div');
+      bar.id = 'kl-bar';
       const h = historyBtn('');
       const g = makeBtn('kl-gear', GEAR, 'Kick Lite settings (Alt+K)', openPanel, '');
-      h.style.cssText += style;
-      g.style.cssText += style;
-      fab.append(h, g);
-      document.body.appendChild(fab);
+      for (const b of [h, g]) {
+        b.style.cssText += BAR_BTN;
+        b.addEventListener('mouseenter', () => { b.style.background = 'rgba(255,255,255,.1)'; });
+        b.addEventListener('mouseleave', () => { b.style.background = 'transparent'; });
+      }
+      bar.append(h, g);
+      document.documentElement.appendChild(bar);
       updateBadges();
-    } else if (anchors.length && fab) fab.remove();
+    }
+    positionBar();
+  }
+  function positionBar() {
+    if (!bar) return;
+    const base = 'position:fixed;z-index:2147483640;display:flex;gap:4px;align-items:center;';
+    const theatre = document.fullscreenElement || document.querySelector('[data-theatre="true"]');
+    const nav = !theatre && topNav();
+    const kids = nav ? [...nav.children].filter((c) => { const r = c.getBoundingClientRect(); return r.width > 0 && r.height > 0; }) : [];
+    if (kids.length) {
+      const nr = nav.getBoundingClientRect();
+      const lr = kids[0].getBoundingClientRect();
+      const next = kids[1] && kids[1].getBoundingClientRect();
+      const left = Math.round(lr.right + 12);
+      if (!next || left + 80 <= next.left) {
+        bar.style.cssText = base + `top:${Math.round(nr.top + (nr.height - 36) / 2)}px;left:${left}px;`;
+        return;
+      }
+    }
+    // No usable top bar (theatre mode, fullscreen, very narrow window): small corner pill.
+    bar.style.cssText = base + (document.fullscreenElement ? 'display:none;' :
+      'left:12px;bottom:12px;padding:2px;background:#111418;border:1px solid #2a2f37;border-radius:12px;opacity:.85;');
   }
   window.addEventListener('keydown', (e) => {
     if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyK') { e.preventDefault(); openPanel(); }
@@ -843,7 +846,11 @@
         for (const n of m.addedNodes) if (n.nodeType === 1) freezeIn(n);
       }
     }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
-    setInterval(ensureNavButton, 2000);
+    setInterval(ensureNavButton, 1000);
+    // Safety sweep for emotes React swapped in without a mutation we caught.
+    setInterval(() => { if (S.staticEmotes) document.querySelectorAll(EMOTE_SEL).forEach(freeze); }, 3000);
+    window.addEventListener('resize', positionBar);
+    document.addEventListener('fullscreenchange', positionBar);
   });
   window.addEventListener('load', () => { greenVars = null; applyAccent(); });
   window.addEventListener('kl:nav', () => setTimeout(() => { ensureNavButton(); if (S.accentOn && !greenVars?.length) { greenVars = null; applyAccent(); } }, 800));
